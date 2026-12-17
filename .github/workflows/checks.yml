@@ -1,0 +1,85 @@
+name: Checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  framework:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      tasks: ${{ steps.discover.outputs.tasks }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check contribution scope before running task code
+        if: github.event_name == 'pull_request' && !github.event.repository.is_template
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # Keep the runtime suite available for framework maintenance, including
+          # bulk runtime-copy updates. The independent merge check covers every downstream PR.
+          if git diff --quiet --no-renames "$BASE_SHA...$HEAD_SHA" -- ':(glob)tasks/*/**' \
+              ':(exclude,glob)tasks/example-*/**' ':(exclude,glob)tasks/*/environment/aisle_lab.py'; then
+            exit 0
+          fi
+          git show "${BASE_SHA}:tools/check_task_pr.py" | python3 -I - "$BASE_SHA" "$HEAD_SHA"
+      - uses: astral-sh/setup-uv@v5
+      - name: Discover tasks
+        id: discover
+        shell: python
+        run: |
+          import json, os
+          from pathlib import Path
+
+          # Include incomplete tasks so a missing task.toml fails the check.
+          tasks = sorted(str(p) for p in Path("tasks").iterdir() if p.is_dir() and not p.name.startswith("."))
+          if not tasks:
+              raise SystemExit("No task directories found under tasks/")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("tasks=" + json.dumps(tasks), file=output)
+      - name: Runtime and contributor tests
+        run: uv run --python 3.12 --no-project --with pytest --with pyyaml python -m pytest tests -q
+      - name: Suspend a Harbor trial with a scripted agent
+        if: github.event.repository.is_template
+        env:
+          AISLE_TEST_DOCKER: "1"
+        run: uv run --python 3.12 --no-project --with pytest --with harbor==0.28.0 python -m pytest tests/test_suspend_docker.py -q
+
+  task:
+    needs: framework
+    name: Harbor / ${{ matrix.task }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        task: ${{ fromJSON(needs.framework.outputs.tasks) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v5
+      - name: Check task and verify rewards
+        env:
+          TASK: ${{ matrix.task }}
+        run: uv run --python 3.12 --no-project python tools/aisle.py check "$TASK" --run
+
+  # Keep one stable required check for branch protection as contributors add tasks.
+  checks:
+    needs: [framework, task]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require all checks to pass
+        run: test "${{ needs.framework.result }}" = success && test "${{ needs.task.result }}" = success

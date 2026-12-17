@@ -1,0 +1,48 @@
+# Copies each results release (made by `tools/aisle.py upload`) to the maintainers' private
+# Hugging Face dataset. Contributors need no Hugging Face access; the token is a repository secret.
+# Setup: variable AISLE_RESULTS_DATASET (e.g. "user/aisle-results"), secret AISLE_HF_TOKEN.
+name: Sync results
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    if: startsWith(github.event.release.tag_name, 'results-')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the results destination
+        env:
+          HF_TOKEN: ${{ secrets.AISLE_HF_TOKEN }}
+          DATASET: ${{ vars.AISLE_RESULTS_DATASET }}
+        run: |
+          if [ -z "$HF_TOKEN" ] || [ -z "$DATASET" ]; then
+            echo "::error::Set AISLE_HF_TOKEN and AISLE_RESULTS_DATASET to transfer results. The bundle is still in the GitHub release."
+            exit 1
+          fi
+      - name: Download the results bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "*.tar.gz" --dir bundle
+      - name: Upload to the results dataset
+        env:
+          HF_TOKEN: ${{ secrets.AISLE_HF_TOKEN }}
+          DATASET: ${{ vars.AISLE_RESULTS_DATASET }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          python -m pip install --quiet "huggingface_hub==0.36.0"
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          from huggingface_hub import HfApi
+          repo, tag = os.environ["GITHUB_REPOSITORY"].split("/")[1], os.environ["TAG"]
+          for bundle in Path("bundle").glob("*.tar.gz"):
+              HfApi(token=os.environ["HF_TOKEN"]).upload_file(
+                  path_or_fileobj=str(bundle), path_in_repo=f"{repo}/{tag}/{bundle.name}",
+                  repo_id=os.environ["DATASET"], repo_type="dataset", commit_message=f"{repo} {tag}")
+          PY

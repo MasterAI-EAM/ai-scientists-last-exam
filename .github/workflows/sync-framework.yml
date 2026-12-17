@@ -1,0 +1,79 @@
+# Pushes the framework to every task repository after it changes here. Runs only in the template
+# repository. Each task repository gets one "Sync" commit on main that updates framework files;
+# contributors' tasks are never overwritten (see sync-repo in tools/aisle.py).
+# Setup in the template repository: secret SYNC_TOKEN, a token of the organization with Contents read
+# and write on its repositories. Every repository of the organization named aisle-task-* (except this
+# template and archived ones) is synced, so new task repositories need no setup.
+# The log names no task repository or task: each is shown as "repository N of M", numbered in
+# alphabetical order of the repository names, and any name that still appears is masked.
+name: Sync framework
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    if: github.event.repository.is_template
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Sync each task repository
+        env:
+          TOKEN: ${{ secrets.SYNC_TOKEN }}
+          OWNER: ${{ github.repository_owner }}
+          TEMPLATE: ${{ github.repository }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::notice::SYNC_TOKEN is not set; nothing to sync"
+            exit 0
+          fi
+          REPOS=$(GH_TOKEN="$TOKEN" gh api --paginate "orgs/$OWNER/repos?per_page=100" \
+            --jq '.[] | select(.name | startswith("aisle-task-")) | select(.archived | not) | .full_name' \
+            | grep -vx "$TEMPLATE" | sort || true)
+          if [ -z "$REPOS" ]; then
+            echo "::error::SYNC_TOKEN sees no aisle-task-* repositories. Check that the token covers all"\
+          " repositories of $OWNER and that the organization has approved it."
+            exit 1
+          fi
+          for repo in $REPOS; do
+            echo "::add-mask::$repo"
+            echo "::add-mask::${repo#*/}"
+          done
+          total=$(echo "$REPOS" | wc -l)
+          status=0
+          n=0
+          for repo in $REPOS; do
+            n=$((n + 1))
+            echo "::group::repository $n of $total"
+            dir="repos/${repo#*/}"
+            if git clone --quiet "https://x-access-token:${TOKEN}@github.com/${repo}.git" "$dir"; then
+              for task in "$dir"/tasks/*/; do
+                [ -d "$task" ] || continue
+                name=$(basename "$task")
+                case "$name" in example-*) ;; *) echo "::add-mask::$name" ;; esac
+              done
+            fi
+            if [ -d "$dir/.git" ] && uv run --python 3.12 --no-project python tools/aisle.py sync-repo "$dir"; then
+              cd "$dir"
+              git add -A
+              if git diff --cached --quiet; then
+                echo "already up to date"
+              else
+                git -c user.name="AISLE framework sync" -c user.email="aisle.science@gmail.com" \
+                  commit --quiet -m "Sync: AISLE framework @${GITHUB_SHA::12}"
+                git push --quiet origin HEAD:main || status=1
+              fi
+              cd - > /dev/null
+            else
+              echo "::error::repository $n of $total did not sync"
+              status=1
+            fi
+            echo "::endgroup::"
+          done
+          exit $status

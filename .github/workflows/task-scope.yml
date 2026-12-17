@@ -1,0 +1,29 @@
+# This required check reads Git objects only. The workflow and checker come from
+# the base repository's default branch. Never check out or execute PR code here.
+name: Task contributions
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, edited]
+
+permissions:
+  contents: read
+
+jobs:
+  scope:
+    name: Task contribution scope
+    if: ${{ !github.event.repository.is_template }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - name: Check changed paths and framework copies
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git fetch --no-tags origin "$BASE_SHA" "$HEAD_SHA"
+          python3 -I tools/check_task_pr.py "$BASE_SHA" "$HEAD_SHA"
