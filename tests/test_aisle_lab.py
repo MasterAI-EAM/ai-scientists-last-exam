@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
+import os
+import py_compile
 import socket
 import sys
 import threading
@@ -327,6 +330,45 @@ def test_state_of_another_lab_is_refused(tmp_path):
     A.Gateway(make_lab(), tmp_path).submit("measure", {"x": 1})
     with pytest.raises(SystemExit):
         A.Gateway(A.Lab(budget=3), tmp_path)
+
+
+def test_ledger_tracks_executed_source_even_with_stale_bytecode(tmp_path):
+    entry = tmp_path / "lab.py"
+    source = (b"from aisle_lab import Lab\n"
+              b"lab = Lab(2, inputs={'data': b'raw'})\n"
+              b"@lab.action()\ndef measure():\n    return 1\n")
+    entry.write_bytes(source)
+    stamp = entry.stat().st_mtime_ns
+    py_compile.compile(str(entry), doraise=True, invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)
+    changed = source.replace(b"return 1", b"return 2")
+    entry.write_bytes(changed)
+    os.utime(entry, ns=(stamp, stamp))  # Same size and mtime as the cached module.
+
+    lab = A.load_lab(str(entry))
+    gw = A.Gateway(lab, tmp_path)
+    assert gw.submit("measure", {})[1]["result"] == 2
+    ledger = (tmp_path / "ledger.json").read_text()
+    assert json.loads(ledger)["lab_provenance"] == {
+        "entrypoint_sha256": hashlib.sha256(changed).hexdigest(),
+        "inputs_sha256": {"data": hashlib.sha256(b"raw").hexdigest()},
+    }
+    assert "raw" not in ledger and "data" not in json.dumps(lab.describe())
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_missing_or_inconsistent_provenance_preserves_the_ledger(tmp_path, legacy):
+    A.Gateway(make_lab(), tmp_path)
+    path = tmp_path / "ledger.json"
+    saved = json.loads(path.read_text())
+    if legacy:
+        del saved["lab_provenance"]
+    else:
+        saved["lab_provenance"]["inputs_sha256"]["data"] = "0" * 64
+    original = json.dumps(saved).encode()
+    path.write_bytes(original)
+    with pytest.raises(SystemExit, match="new --state"):
+        A.Gateway(make_lab(), tmp_path)
+    assert path.read_bytes() == original
 
 
 def test_resolve_closes_a_stuck_call_by_hand(tmp_path):
